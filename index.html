@@ -115,6 +115,11 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
   const APPAREIL = IOS ? (/iPhone/.test(ua) ? "iPhone" : "iPad") : /Mac/.test(ua) ? "Mac" : "appareil";
   const NOM = IOS ? "Face ID / Touch ID" : /Mac/.test(ua) ? "Touch ID" : "la biométrie";
   const Nom = NOM[0].toUpperCase() + NOM.slice(1);
+  // App installée sur un Mac par un navigateur Chromium (fenêtre à part ; pas Safari, qui n'a pas userAgentData) :
+  // le trousseau du Mac n'y est pas joignable, la clé d'accès irait dans le profil du navigateur, qui ne rend
+  // aucun secret (PRF). Constaté dans Brave 158 le 09/12/2026 ; suivi par Chromium sous crbug.com/364926914.
+  const APP_MAC = !IOS && /Mac/.test(ua) && !!navigator.userAgentData && !!window.matchMedia
+    && matchMedia("(display-mode: standalone), (display-mode: minimal-ui), (display-mode: window-controls-overlay)").matches;
   const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
   const alea = n => crypto.getRandomValues(new Uint8Array(n));
   let bioOk = false, marque = "", phraseEnCours = false, bioEnCours = false, bioAbandon = null, ouvert = false;
@@ -208,6 +213,7 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
     try {
       if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials || !crypto.subtle) return false;
       if (/^[\d.]+$|:/.test(location.hostname)) return false;   // une adresse IP ne peut pas porter de clé d'accès
+      if (APP_MAC) return false;                                // ni créer ni relire ici : voir APP_MAC
       if (!(await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable())) return false;
       if (PublicKeyCredential.getClientCapabilities) {
         const c = await PublicKeyCredential.getClientCapabilities();
@@ -306,7 +312,7 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
         : enCours ? "La clé d'accès est créée. Un second geste termine l'activation."
         : "L'activation de " + NOM + " n'a pas abouti.";
       // Le second geste demandé à part est un cas normal : pas de détail la première fois.
-      detail = sansIssue || (enCours && !avait) ? "" : "Détail : " + (issue.name || "Erreur") + (m ? " — " + m : "");
+      detail = m === "stockage" || (enCours && !avait && !sansIssue) ? "" : "Détail : " + (issue.name || "Erreur") + (m ? " — " + m : "");
     }
   };
 
@@ -414,7 +420,14 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
   $("bio-off").textContent = "Désactiver " + NOM + " sur cet appareil";
   (async () => {
     bioOk = await bioPossible();
-    if (!bioOk) return;
+    if (!bioOk) {
+      // L'app installée ne peut pas s'en servir, un onglet oui : on le dit, plutôt que de laisser chercher la case.
+      if (APP_MAC && window.isSecureContext && window.PublicKeyCredential) {
+        $("bio-note").textContent = "Dans cette app installée, le navigateur ne permet pas " + NOM + ". Il reste disponible dans un onglet, à la même adresse.";
+        $("bio-note").hidden = false;
+      }
+      return;
+    }
     marque = await bioMarque();
     // L'essai à l'ouverture attend la fin de la page : son instantané doit contenir tout le fichier.
     if (document.readyState === "loading") await new Promise(res => document.addEventListener("DOMContentLoaded", res, { once: true }));
