@@ -62,6 +62,7 @@
   .avec-bio #go, button.second { background: transparent; color: var(--accent); border: 1px solid var(--baseline); }
   .note { color: var(--text-2); font-size: 13px; margin-top: 12px; }
   #bio-etape .note { margin: 16px 0; }
+  #bio-etape .foot { margin: -6px 0 14px; word-break: break-word; }
   #bio-etape button + button { margin-top: 10px; }
   button.lien { background: none; color: var(--muted); font-size: 12px; font-weight: 500; text-decoration: underline; width: auto; padding: 6px 4px; margin-top: 10px; }
   .etape .hint, .etape #lock-form, .etape #bio-go, .etape #bio-ou, .etape #err, .etape #bio-note, .etape #bio-off { display: none !important; }
@@ -81,7 +82,8 @@
   </form>
   <div id="bio-etape" hidden="">
     <p class="note" id="bio-msg"></p>
-    <button type="button" id="bio-re">Réessayer</button>
+    <p class="foot" id="bio-detail" hidden=""></p>
+    <button type="button" id="bio-re">Activer Face ID / Touch ID</button>
     <button type="button" id="bio-non" class="second">Continuer sans</button>
   </div>
   <p class="err" id="err"></p>
@@ -265,34 +267,46 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
     enCours = null;
   };
 
-  // Après un déverrouillage par code ou phrase, case cochée : on active avant d'ouvrir l'app.
+  // Après un déverrouillage par code ou phrase, case cochée : une dernière étape, avant d'ouvrir l'app.
+  // Chaque demande à l'appareil part DIRECTEMENT d'un clic (certains navigateurs refusent une demande
+  // lancée après coup, une fois le déchiffrement fini) ; un échec affiche le détail rendu par le navigateur.
   const bioProposer = async Kraw => {
     const ancien = bioLire();
     carte.classList.remove("avec-bio");
     carte.classList.add("etape");
     $("bio-etape").hidden = false;
+    let msg = "Code accepté. Dernière étape : activer " + NOM + " sur cet appareil.", detail = "", sansIssue = false;
     for (;;) {
-      $("bio-msg").textContent = "Activation de " + NOM + "… suivez la demande de l'appareil.";
-      $("bio-re").hidden = $("bio-non").hidden = true;
-      try {
-        await bioActiver(Kraw);
-        if (ancien) bioSignaler(ancien);
+      $("bio-msg").textContent = msg;
+      $("bio-detail").textContent = detail; $("bio-detail").hidden = !detail;
+      $("bio-re").hidden = sansIssue;
+      $("bio-re").disabled = $("bio-non").disabled = false;
+      $("bio-re").textContent = enCours ? "Terminer l'activation" : detail ? "Réessayer" : "Activer " + NOM;
+      $("bio-non").textContent = sansIssue ? "Continuer" : "Continuer sans";
+      const avait = !!enCours;
+      // faux : on continue sans ; null : activé ; sinon l'erreur de l'essai
+      const issue = await new Promise(res => {
+        $("bio-re").onclick = () => {
+          $("bio-msg").textContent = "Suivez la demande de l'appareil…";
+          $("bio-detail").hidden = true;
+          $("bio-re").disabled = $("bio-non").disabled = true;
+          res(bioActiver(Kraw).then(() => null, ex => ex || new Error("?")));
+        };
+        $("bio-non").onclick = () => res(false);
+      });
+      if (issue === null) { if (ancien) bioSignaler(ancien); return; }
+      if (issue === false) {
+        if (enCours) { bioSignaler(enCours); enCours = null; }
         return;
-      } catch (ex) {
-        const m = (ex && ex.message) || "", sansIssue = /^prf/.test(m) || m === "stockage";
-        $("bio-msg").textContent = /^prf/.test(m)
-          ? "Ce navigateur ne sait pas protéger la clé avec " + NOM + ". Le code et les phrases restent le seul accès ici."
-          : m === "stockage" ? "Ce navigateur refuse d'enregistrer l'activation. Le code et les phrases restent le seul accès ici."
-          : "L'activation de " + NOM + " n'a pas abouti.";
-        $("bio-re").hidden = sansIssue;
-        $("bio-non").hidden = false;
-        $("bio-non").textContent = sansIssue ? "Continuer" : "Continuer sans";
-        const encore = await new Promise(res => { $("bio-re").onclick = () => res(true); $("bio-non").onclick = () => res(false); });
-        if (!encore || sansIssue) {
-          if (enCours) { bioSignaler(enCours); enCours = null; }
-          return;
-        }
       }
+      const m = issue.message || "";
+      sansIssue = /^prf/.test(m) || m === "stockage";
+      msg = /^prf/.test(m) ? "Ce navigateur ne sait pas protéger la clé avec " + NOM + ". Le code et les phrases restent le seul accès ici."
+        : m === "stockage" ? "Ce navigateur refuse d'enregistrer l'activation. Le code et les phrases restent le seul accès ici."
+        : enCours ? "La clé d'accès est créée. Un second geste termine l'activation."
+        : "L'activation de " + NOM + " n'a pas abouti.";
+      // Le second geste demandé à part est un cas normal : pas de détail la première fois.
+      detail = sansIssue || (enCours && !avait) ? "" : "Détail : " + (issue.name || "Erreur") + (m ? " — " + m : "");
     }
   };
 
@@ -337,7 +351,7 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
         $("bio-on").checked = true;           // elle servait : on propose de la refaire
         err.textContent = Nom + " est à réactiver : saisissez votre code ou l'une de vos phrases.";
       } else if (!silencieux) {
-        err.textContent = Nom + " n'a pas abouti. Réessayez, ou saisissez votre code ou l'une de vos phrases.";
+        err.textContent = Nom + " n'a pas abouti (" + ((ex && ex.name) || "erreur") + "). Réessayez, ou saisissez votre code ou l'une de vos phrases.";
       }
       return;
     }
