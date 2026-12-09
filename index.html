@@ -53,18 +53,40 @@
   button:disabled { opacity: 0.6; cursor: default; }
   .err { color: var(--err); font-size: 13.5px; margin-top: 12px; min-height: 18px; }
   .foot { color: var(--muted); font-size: 11.5px; margin-top: 18px; }
+  [hidden] { display: none !important; }
+  input[type="checkbox"] { width: 18px; height: 18px; margin: 0; padding: 0; flex: none; accent-color: var(--accent); }
+  input[type="checkbox"]:focus { outline-offset: 2px; }
+  .opt { display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--text-2); font-size: 13.5px; margin-bottom: 12px; cursor: pointer; }
+  #bio-go { margin-top: 16px; }
+  .ou { color: var(--muted); font-size: 12.5px; margin: 12px 0 8px; }
+  .avec-bio #go, button.second { background: transparent; color: var(--accent); border: 1px solid var(--baseline); }
+  .note { color: var(--text-2); font-size: 13px; margin-top: 12px; }
+  #bio-etape .note { margin: 16px 0; }
+  #bio-etape button + button { margin-top: 10px; }
+  button.lien { background: none; color: var(--muted); font-size: 12px; font-weight: 500; text-decoration: underline; width: auto; padding: 6px 4px; margin-top: 10px; }
+  .etape .hint, .etape #lock-form, .etape #bio-go, .etape #bio-ou, .etape #err, .etape #bio-note, .etape #bio-off { display: none !important; }
 </style>
 </head>
 <body>
 <div class="lock-card">
   <div class="lock-icon">🔒</div>
   <h1>Aurum</h1>
+  <button type="button" id="bio-go" hidden="">Déverrouiller avec Face ID / Touch ID</button>
+  <p class="ou" id="bio-ou" hidden="">ou</p>
   <p class="hint">Entrez votre code, ou l'une de vos phrases.</p>
   <form id="lock-form">
     <input type="password" id="pw" autocomplete="off" placeholder="Code ou phrase" autofocus="">
+    <label class="opt" id="bio-opt" hidden=""><input type="checkbox" id="bio-on"> <span id="bio-opt-txt">Activer Face ID / Touch ID sur cet appareil</span></label>
     <button type="submit" id="go">Déverrouiller</button>
   </form>
+  <div id="bio-etape" hidden="">
+    <p class="note" id="bio-msg"></p>
+    <button type="button" id="bio-re">Réessayer</button>
+    <button type="button" id="bio-non" class="second">Continuer sans</button>
+  </div>
   <p class="err" id="err"></p>
+  <p class="note" id="bio-note" hidden=""></p>
+  <button type="button" class="lien" id="bio-off" hidden="">Désactiver Face ID / Touch ID sur cet appareil</button>
   <p class="foot">Chiffrement AES-256 · vos données ne circulent jamais en clair</p>
 </div>
 <script>
@@ -76,29 +98,37 @@ const DATA_B64="";
 const PREV_B64="XBbLbyFiHztGOGZIPZ0GXXcAlDbh7FvGgMD848iKhNcVc1dRVzBTwXI1QaRARTsKrMJtMSqkDQoXxMkO";
 const b64ToBuf = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
 const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêëîïôöùûüç]+/g, " ").trim().replace(/\s+/g, " ");
-document.getElementById("lock-form").addEventListener("submit", async e => {
-  e.preventDefault();
-  const btn = document.getElementById("go"), err = document.getElementById("err");
-  err.textContent = "";
+// ── Déverrouillage par Face ID / Touch ID (09/12/2026) ───────────────────────────────────────────
+// Une clé d'accès (WebAuthn) liée à cet appareil rend, après le geste biométrique, un secret de
+// 32 octets (extension PRF). Ce secret enveloppe la clé maîtresse ; l'enveloppe reste dans le
+// stockage de CET appareil — jamais dans le fichier, jamais sur le réseau. Le code et les phrases
+// ouvrent toujours : rien de ce qui suit ne touche au sel, aux wraps ni au payload.
+{
+  const $ = id => document.getElementById(id);
+  const carte = document.querySelector(".lock-card"), CARTE0 = carte.innerHTML;
+  const BIO_LS = "verrou-aurum";   // hors du préfixe aurum* : ni sauvegardé, ni restauré, ni synchronisé
+  const BIO_RAPPEL_JOURS = 30;     // le code ou la phrase est redemandé de temps en temps, pour ne pas l'oublier
+  const ua = navigator.userAgent || "";
+  const IOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  const APPAREIL = IOS ? (/iPhone/.test(ua) ? "iPhone" : "iPad") : /Mac/.test(ua) ? "Mac" : "appareil";
+  const NOM = IOS ? "Face ID / Touch ID" : /Mac/.test(ua) ? "Touch ID" : "la biométrie";
+  const Nom = NOM[0].toUpperCase() + NOM.slice(1);
+  const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+  const alea = n => crypto.getRandomValues(new Uint8Array(n));
+  let bioOk = false, marque = "", phraseEnCours = false, bioEnCours = false, bioAbandon = null, ouvert = false;
+  let enCours = null;              // clé d'accès créée mais secret pas encore rendu : on ne la recrée pas au nouvel essai
+
   // Instantané du shell pris AVANT de toucher au bouton : « Enregistrer le fichier » le réutilise tel quel
   // (un instantané pris pendant le déchiffrement figeait le bouton sur « Déchiffrement… », fichier inutilisable).
-  window.__AURUM_SHELL = "<!DOCTYPE html>\n" + document.documentElement.outerHTML;
-  btn.disabled = true; btn.textContent = "Déchiffrement…";
-  try {
-    const input = document.getElementById("pw").value;
-    const km = await crypto.subtle.importKey("raw", new TextEncoder().encode(normSecret(input)), "PBKDF2", false, ["deriveKey"]);
-    const dk = await crypto.subtle.deriveKey(
-      { name: "PBKDF2", salt: b64ToBuf(SALT_B64), iterations: 310000, hash: "SHA-256" },
-      km, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
-    let Kraw = null;
-    for (const w of WRAPS_B64.split("|")) {
-      const buf = b64ToBuf(w);
-      try {
-        Kraw = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, dk, buf.slice(12)));
-        break;
-      } catch (ignored) { /* pas ce wrap : on essaie le suivant */ }
-    }
-    if (!Kraw) throw new Error("aucun wrap");
+  // La carte y est remise telle qu'écrite dans le fichier : rien de l'état Face ID de cet appareil n'y entre.
+  const instantane = () => {
+    const c = document.documentElement.cloneNode(true), k = c.querySelector(".lock-card");
+    k.className = "lock-card"; k.innerHTML = CARTE0;
+    window.__AURUM_SHELL = "<!DOCTYPE html>\n" + c.outerHTML;
+  };
+
+  // De la clé maîtresse brute au contenu : rien n'est encore affiché, une clé qui n'ouvre pas lève une erreur.
+  const dechiffrer = async Kraw => {
     const K = await crypto.subtle.importKey("raw", Kraw, { name: "AES-GCM" }, true, ["encrypt", "decrypt"]);
     // Anciennes clés (après un changement de clé), scellées par K : l'app s'en sert pour relire et
     // migrer ce qui avait été chiffré avant. Seul qui ouvre ce fichier peut les lire.
@@ -120,13 +150,19 @@ document.getElementById("lock-form").addEventListener("submit", async e => {
       data = new TextDecoder().decode(await crypto.subtle.decrypt(
         { name: "AES-GCM", iv: b64ToBuf(DATA_B64.slice(0, dot)) }, K, b64ToBuf(DATA_B64.slice(dot + 1))));
     }
-    window.__AURUM_KEY = K;
-    window.__AURUM_SRC = src;
-    window.__AURUM_DATA = data;
+    return { Kraw, K, prev, src, data };
+  };
+
+  const injecter = o => {
+    if (ouvert) return;
+    ouvert = true;
+    window.__AURUM_KEY = o.K;
+    window.__AURUM_SRC = o.src;
+    window.__AURUM_DATA = o.data;
     // Injecter l'app dans le document courant (même origine → localStorage préservé).
     // document.write n'exécute pas les scripts ici : on recrée les <script>,
     // enveloppés dans une IIFE pour isoler leurs déclarations de celles du shell.
-    const doc = new DOMParser().parseFromString(src, "text/html");
+    const doc = new DOMParser().parseFromString(o.src, "text/html");
     document.title = doc.title || "Aurum";
     document.head.innerHTML = doc.head.innerHTML;
     const scripts = [...doc.body.querySelectorAll("script")];
@@ -137,12 +173,240 @@ document.getElementById("lock-form").addEventListener("submit", async e => {
       s.textContent = "(function(){\n" + old.textContent + "\n})();";
       document.body.appendChild(s);
     }
-  } catch (ex) {
-    err.textContent = "Code ou phrase incorrect.";
-    btn.disabled = false; btn.textContent = "Déverrouiller";
-    document.getElementById("pw").select();
-  }
-});
+  };
+
+  // ── Ce que cet appareil garde : { v, id (clé d'accès), sel (PRF), w (clé maîtresse enveloppée, iv‖ct),
+  //    f (marque du fichier), t (dernière ouverture par code ou phrase) } ──
+  const bioLire = () => {
+    try {
+      const r = JSON.parse(localStorage.getItem(BIO_LS) || "null");
+      return r && r.v === 1 && r.id && r.sel && r.w ? r : null;
+    } catch (e) { return null; }
+  };
+  const bioEcrire = r => { try { localStorage.setItem(BIO_LS, JSON.stringify(r)); return true; } catch (e) { return false; } };
+  // Marque du fichier : change avec le sel, donc à chaque changement de clé (l'enveloppe est alors périmée).
+  const bioMarque = async () =>
+    b64(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("aurum/bio/fichier/" + SALT_B64))).slice(0, 16);
+  // Prévient le gestionnaire de mots de passe qu'une clé d'accès ne sert plus (quand il sait l'entendre).
+  const bioSignaler = r => {
+    try {
+      if (r && r.id && PublicKeyCredential.signalUnknownCredential) {
+        PublicKeyCredential.signalUnknownCredential({
+          rpId: location.hostname,
+          credentialId: r.id.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+        }).catch(() => {});
+      }
+    } catch (e) { /* tant pis : elle se retire aussi à la main */ }
+  };
+  const bioOublier = r => {
+    try { localStorage.removeItem(BIO_LS); } catch (e) { /* tant pis */ }
+    bioSignaler(r);
+  };
+  const bioPossible = async () => {
+    try {
+      if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials || !crypto.subtle) return false;
+      if (/^[\d.]+$|:/.test(location.hostname)) return false;   // une adresse IP ne peut pas porter de clé d'accès
+      if (!(await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable())) return false;
+      if (PublicKeyCredential.getClientCapabilities) {
+        const c = await PublicKeyCredential.getClientCapabilities();
+        if (c && c["extension:prf"] === false) return false;
+      }
+      return true;
+    } catch (e) { return false; }
+  };
+
+  // Le geste biométrique : rend le secret de 32 octets propre à cette clé d'accès et à ce sel.
+  const bioSecret = async (r, signal) => {
+    const a = await navigator.credentials.get({
+      signal,
+      publicKey: {
+        challenge: alea(32), timeout: 60000, userVerification: "required",
+        allowCredentials: [{ type: "public-key", id: b64ToBuf(r.id), transports: ["internal"] }],
+        extensions: { prf: { eval: { first: b64ToBuf(r.sel) } } }
+      }
+    });
+    const x = (a.getClientExtensionResults() || {}).prf;
+    if (!x || !x.results || !x.results.first) throw new Error("prf");
+    return x.results.first;
+  };
+  const bioCle = async (prf, usage) => crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(32), info: new TextEncoder().encode("aurum/bio/v1") },
+    await crypto.subtle.importKey("raw", prf, "HKDF", false, ["deriveKey"]),
+    { name: "AES-GCM", length: 256 }, false, usage);
+
+  // Activation : crée la clé d'accès, obtient son secret, enveloppe la clé maîtresse, range l'enveloppe ici.
+  const bioActiver = async Kraw => {
+    let prf = null;
+    if (!enCours) {
+      const sel = alea(32);
+      const c = await navigator.credentials.create({
+        publicKey: {
+          challenge: alea(32), rp: { name: "Aurum" },
+          // Un identifiant neuf par appareil : une clé d'accès synchronisée n'écrase pas celle d'un autre appareil.
+          user: { id: alea(16), name: "Aurum · " + APPAREIL + " · " + new Date().toISOString().slice(0, 10), displayName: "Aurum" },
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+          authenticatorSelection: { authenticatorAttachment: "platform", residentKey: "preferred", userVerification: "required" },
+          timeout: 60000, attestation: "none",
+          extensions: { prf: { eval: { first: sel } } }
+        }
+      });
+      enCours = { v: 1, id: b64(c.rawId), sel: b64(sel) };
+      const x = (c.getClientExtensionResults() || {}).prf || {};
+      if (x.results && x.results.first) prf = x.results.first;
+      else if (x.enabled === false) throw new Error("prf-absent");
+    }
+    if (!prf) prf = await bioSecret(enCours);   // certains navigateurs ne rendent le secret qu'à l'usage : second geste
+    const iv = alea(12);
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await bioCle(prf, ["encrypt"]), Kraw));
+    const w = new Uint8Array(12 + ct.length);
+    w.set(iv); w.set(ct, 12);
+    const r = { v: 1, id: enCours.id, sel: enCours.sel, w: b64(w), f: marque, t: Date.now() };
+    if (!bioEcrire(r)) throw new Error("stockage");
+    enCours = null;
+  };
+
+  // Après un déverrouillage par code ou phrase, case cochée : on active avant d'ouvrir l'app.
+  const bioProposer = async Kraw => {
+    const ancien = bioLire();
+    carte.classList.remove("avec-bio");
+    carte.classList.add("etape");
+    $("bio-etape").hidden = false;
+    for (;;) {
+      $("bio-msg").textContent = "Activation de " + NOM + "… suivez la demande de l'appareil.";
+      $("bio-re").hidden = $("bio-non").hidden = true;
+      try {
+        await bioActiver(Kraw);
+        if (ancien) bioSignaler(ancien);
+        return;
+      } catch (ex) {
+        const m = (ex && ex.message) || "", sansIssue = /^prf/.test(m) || m === "stockage";
+        $("bio-msg").textContent = /^prf/.test(m)
+          ? "Ce navigateur ne sait pas protéger la clé avec " + NOM + ". Le code et les phrases restent le seul accès ici."
+          : m === "stockage" ? "Ce navigateur refuse d'enregistrer l'activation. Le code et les phrases restent le seul accès ici."
+          : "L'activation de " + NOM + " n'a pas abouti.";
+        $("bio-re").hidden = sansIssue;
+        $("bio-non").hidden = false;
+        $("bio-non").textContent = sansIssue ? "Continuer" : "Continuer sans";
+        const encore = await new Promise(res => { $("bio-re").onclick = () => res(true); $("bio-non").onclick = () => res(false); });
+        if (!encore || sansIssue) {
+          if (enCours) { bioSignaler(enCours); enCours = null; }
+          return;
+        }
+      }
+    }
+  };
+
+  // Ce que la carte montre selon l'état de cet appareil. Rend vrai si le bouton biométrique est offert.
+  const etat = () => {
+    const r = bioOk ? bioLire() : null, actif = !!r && r.f === marque;
+    const rappel = actif && Date.now() - (r.t || 0) > BIO_RAPPEL_JOURS * 864e5;
+    carte.classList.toggle("avec-bio", actif && !rappel);
+    $("bio-go").hidden = $("bio-ou").hidden = !(actif && !rappel);
+    $("bio-off").hidden = !actif;
+    $("bio-opt").hidden = !bioOk || actif;
+    $("bio-on").checked = !!r && !actif;       // clé changée depuis l'activation : on propose de réactiver
+    $("bio-note").hidden = !(rappel || (r && !actif));
+    $("bio-note").textContent = rappel
+      ? "Pour ne pas l'oublier, votre code ou l'une de vos phrases vous est demandé tous les " + BIO_RAPPEL_JOURS + " jours. " + Nom + " revient ensuite."
+      : r && !actif ? "La clé de ce fichier a changé : " + NOM + " est à réactiver." : "";
+    return actif && !rappel;
+  };
+
+  // Déverrouillage biométrique. « silencieux » : essai lancé à l'ouverture, qui échoue sans rien dire.
+  const bioOuvrir = async silencieux => {
+    const r = bioLire();
+    if (!r || bioEnCours || phraseEnCours || ouvert) return;
+    const b = $("bio-go"), err = $("err");
+    bioEnCours = true;
+    bioAbandon = new AbortController();
+    err.textContent = "";
+    instantane();
+    b.disabled = true; b.textContent = "Vérification…";
+    let o = null, geste = false;
+    try {
+      const cle = await bioCle(await bioSecret(r, bioAbandon.signal), ["decrypt"]);
+      geste = true;     // le geste a abouti : si l'enveloppe n'ouvre pas, c'est qu'elle n'est plus la bonne
+      const w = b64ToBuf(r.w);
+      o = await dechiffrer(new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: w.slice(0, 12) }, cle, w.slice(12))));
+    } catch (ex) {
+      bioEnCours = false; bioAbandon = null;
+      b.disabled = false; b.textContent = "Déverrouiller avec " + NOM;
+      if (phraseEnCours || ouvert) return;      // abandonné au profit du code ou de la phrase
+      if (geste) {
+        bioOublier(r); etat();
+        $("bio-on").checked = true;           // elle servait : on propose de la refaire
+        err.textContent = Nom + " est à réactiver : saisissez votre code ou l'une de vos phrases.";
+      } else if (!silencieux) {
+        err.textContent = Nom + " n'a pas abouti. Réessayez, ou saisissez votre code ou l'une de vos phrases.";
+      }
+      return;
+    }
+    injecter(o);
+  };
+
+  $("lock-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    if (phraseEnCours || ouvert) return;
+    const btn = $("go"), err = $("err");
+    err.textContent = "";
+    const activer = bioOk && !$("bio-opt").hidden && $("bio-on").checked;
+    instantane();
+    btn.disabled = true; btn.textContent = "Déchiffrement…";
+    phraseEnCours = true;
+    if (bioAbandon) bioAbandon.abort();         // une demande biométrique en attente cède la place
+    let o = null;
+    try {
+      const input = $("pw").value;
+      const km = await crypto.subtle.importKey("raw", new TextEncoder().encode(normSecret(input)), "PBKDF2", false, ["deriveKey"]);
+      const dk = await crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt: b64ToBuf(SALT_B64), iterations: 310000, hash: "SHA-256" },
+        km, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+      let Kraw = null;
+      for (const w of WRAPS_B64.split("|")) {
+        const buf = b64ToBuf(w);
+        try {
+          Kraw = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, dk, buf.slice(12)));
+          break;
+        } catch (ignored) { /* pas ce wrap : on essaie le suivant */ }
+      }
+      if (!Kraw) throw new Error("aucun wrap");
+      o = await dechiffrer(Kraw);
+    } catch (ex) {
+      if (ouvert) return;
+      err.textContent = "Code ou phrase incorrect.";
+      btn.disabled = false; btn.textContent = "Déverrouiller";
+      phraseEnCours = false;
+      $("pw").select();
+      return;
+    }
+    try {
+      if (activer) await bioProposer(o.Kraw);
+      else {
+        // Ouverture par code ou phrase : le rappel des 30 jours repart de maintenant.
+        const r = bioOk ? bioLire() : null;
+        if (r && r.f === marque) { r.t = Date.now(); bioEcrire(r); }
+      }
+    } catch (ignored) { /* l'activation est un confort : elle n'empêche jamais d'ouvrir */ }
+    injecter(o);
+  });
+
+  $("bio-go").addEventListener("click", () => bioOuvrir(false));
+  $("bio-off").addEventListener("click", () => {
+    const r = bioLire();
+    if (r && confirm("Désactiver " + NOM + " sur cet appareil ?\nLe code et les phrases continuent d'ouvrir Aurum.")) { bioOublier(r); etat(); }
+  });
+  $("bio-go").textContent = "Déverrouiller avec " + NOM;
+  $("bio-opt-txt").textContent = "Activer " + NOM + " sur cet appareil";
+  $("bio-off").textContent = "Désactiver " + NOM + " sur cet appareil";
+  (async () => {
+    bioOk = await bioPossible();
+    if (!bioOk) return;
+    marque = await bioMarque();
+    // L'essai à l'ouverture attend la fin de la page : son instantané doit contenir tout le fichier.
+    if (document.readyState === "loading") await new Promise(res => document.addEventListener("DOMContentLoaded", res, { once: true }));
+    if (etat() && document.visibilityState === "visible") bioOuvrir(true);
+  })();
+}
 </script>
 <script>
 // Service worker : uniquement en http(s). En file:// (double-clic) on ne fait rien,
