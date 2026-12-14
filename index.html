@@ -113,7 +113,13 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
   const ua = navigator.userAgent || "";
   const IOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
   const APPAREIL = IOS ? (/iPhone/.test(ua) ? "iPhone" : "iPad") : /Mac/.test(ua) ? "Mac" : "appareil";
-  const NOM = IOS ? "Face ID / Touch ID" : /Mac/.test(ua) ? "Touch ID" : "la biométrie";
+  // App native (iPhone, Mac) : l'enclave sécurisée de l'appareil rend, après Face ID / Touch ID seulement, un secret
+  // de 32 octets. Il tient le rôle de la clé d'accès (« n » dans l'enveloppe, « id » = ce que l'app demande de garder) ;
+  // l'enveloppe, la marque du fichier et le rappel restent ceux d'ici. Dans l'app, jamais de clé d'accès du web.
+  const DANS_APP = (() => { try { const h = window.webkit.messageHandlers; return !!(h.notifications || h.biometrie); } catch (e) { return false; } })();
+  const NATIF = (() => { try { const b = window.AppIPhone.biometrie; return b.secret && b.secret.creer && b.secret.lire ? b : null; } catch (e) { return null; } })();
+  const NOM = NATIF ? (NATIF.type === "faceID" ? "Face ID" : NATIF.type === "touchID" ? "Touch ID" : "la biométrie")
+    : IOS ? "Face ID / Touch ID" : /Mac/.test(ua) ? "Touch ID" : "la biométrie";
   const Nom = NOM[0].toUpperCase() + NOM.slice(1);
   // App installée sur un Mac par un navigateur Chromium (fenêtre à part ; pas Safari, qui n'a pas userAgentData) :
   // le trousseau du Mac n'y est pas joignable, la clé d'accès irait dans le profil du navigateur, qui ne rend
@@ -187,7 +193,7 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
   const bioLire = () => {
     try {
       const r = JSON.parse(localStorage.getItem(BIO_LS) || "null");
-      return r && r.v === 1 && r.id && r.sel && r.w ? r : null;
+      return r && r.v === 1 && r.id && r.sel && r.w && !r.n === !NATIF ? r : null;
     } catch (e) { return null; }
   };
   const bioEcrire = r => { try { localStorage.setItem(BIO_LS, JSON.stringify(r)); return true; } catch (e) { return false; } };
@@ -197,6 +203,7 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
   // Prévient le gestionnaire de mots de passe qu'une clé d'accès ne sert plus (quand il sait l'entendre).
   const bioSignaler = r => {
     try {
+      if (r && r.n) { if (NATIF) NATIF.secret.oublier(r.id).catch(() => {}); return; }
       if (r && r.id && PublicKeyCredential.signalUnknownCredential) {
         PublicKeyCredential.signalUnknownCredential({
           rpId: location.hostname,
@@ -211,6 +218,8 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
   };
   const bioPossible = async () => {
     try {
+      if (NATIF) return !!crypto.subtle;
+      if (DANS_APP) return false;
       if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials || !crypto.subtle) return false;
       if (/^[\d.]+$|:/.test(location.hostname)) return false;   // une adresse IP ne peut pas porter de clé d'accès
       if (APP_MAC) return false;                                // ni créer ni relire ici : voir APP_MAC
@@ -225,6 +234,11 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
 
   // Le geste biométrique : rend le secret de 32 octets propre à cette clé d'accès et à ce sel.
   const bioSecret = async (r, signal) => {
+    if (r.n) {
+      // Une demande en attente cède la place au code ou à la phrase : l'app retire sa fenêtre.
+      if (signal) signal.addEventListener("abort", () => { try { NATIF.secret.annuler().catch(() => {}); } catch (e) { /* tant pis */ } }, { once: true });
+      return b64ToBuf(await NATIF.secret.lire(r.id, "ouvrir Aurum"));
+    }
     const a = await navigator.credentials.get({
       signal,
       publicKey: {
@@ -245,7 +259,11 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
   // Activation : crée la clé d'accès, obtient son secret, enveloppe la clé maîtresse, range l'enveloppe ici.
   const bioActiver = async Kraw => {
     let prf = null;
-    if (!enCours) {
+    if (!enCours && NATIF) {
+      const c = await NATIF.secret.creer("activer " + NOM + " pour Aurum");
+      enCours = { v: 1, id: c.id, sel: "natif", n: 1 };
+      prf = b64ToBuf(c.secret);
+    } else if (!enCours) {
       const sel = alea(32);
       const c = await navigator.credentials.create({
         publicKey: {
@@ -269,6 +287,7 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
     const w = new Uint8Array(12 + ct.length);
     w.set(iv); w.set(ct, 12);
     const r = { v: 1, id: enCours.id, sel: enCours.sel, w: b64(w), f: marque, t: Date.now() };
+    if (enCours.n) r.n = 1;
     if (!bioEcrire(r)) throw new Error("stockage");
     enCours = null;
   };
@@ -352,11 +371,11 @@ const normSecret = s => (s || "").toLowerCase().replace(/[^a-z0-9àâäéèêë�
       bioEnCours = false; bioAbandon = null;
       b.disabled = false; b.textContent = "Déverrouiller avec " + NOM;
       if (phraseEnCours || ouvert) return;      // abandonné au profit du code ou de la phrase
-      if (geste) {
+      if (geste || (ex && ex.message === "perdu")) {
         bioOublier(r); etat();
         $("bio-on").checked = true;           // elle servait : on propose de la refaire
         err.textContent = Nom + " est à réactiver : saisissez votre code ou l'une de vos phrases.";
-      } else if (!silencieux) {
+      } else if (!silencieux && !(ex && ex.message === "annulé")) {      // l'app native : demande refermée, rien à dire
         err.textContent = Nom + " n'a pas abouti (" + ((ex && ex.name) || "erreur") + "). Réessayez, ou saisissez votre code ou l'une de vos phrases.";
       }
       return;
